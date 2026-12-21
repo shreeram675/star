@@ -1,0 +1,302 @@
+Coding Agent Specification: Brand Bidding & Visibility Platform (India)
+0. Scope, assumptions, and open questions
+
+Product: A public website where Indian brands and small businesses buy visibility in industry categories (AI, fashion, food, entertainment, automobiles, and others). It has two paid placements, plus organic rankings that cannot be bought.
+
+Revised model (replaces the original live-auction design):
+
+All-Time High (ATH) slot: one permanent prestige placement on the homepage. It is held by the advertiser with the highest winning weekly bid ever recorded.
+This Week slot: one paid featured placement per category, sold by sealed-bid weekly auction.
+Organic ranking: category rankings based on verified reviews and engagement. Paid placements never change organic rank.
+
+Deviations from the original plan (confirm with owner):
+
+No live bidding. Bids are sealed, so there is no "leader" status and no defense timer. Step 21's "live bid updates" and "defense timer" are replaced by a weekly close and a public count of bidders.
+ATH is earned only through weekly auctions. The owner should confirm this is the intended rule.
+
+Assumptions to confirm:
+
+Currency is INR. All money is stored as integer paise.
+Timezone for all business rules is Asia/Kolkata (IST).
+Launch market is India only.
+Minimum weekly bid: ₹99 (configurable).
+
+Legal gate: Real payments, GST invoices, and advertiser contracts must not go live until the company is registered and a CA and lawyer have reviewed the labelling, terms, and data handling. Build the code behind a PAYMENTS_LIVE feature flag that defaults to off. Until it is on, use test mode and mock brands only.
+
+1. Global conventions
+Money: store as BIGINT paise. Never use floats. Display with ₹ and Indian digit grouping.
+Time: store as UTC TIMESTAMPTZ. Compute week boundaries in IST.
+IDs: UUIDv7 or ULID for all primary keys.
+Audit log: every state change to bids, placements, payments, and refunds writes an immutable row to audit_events (actor, action, before, after, timestamp, request ID).
+Idempotency: all write endpoints that involve money accept an Idempotency-Key header. Webhook handlers are idempotent on the gateway event ID.
+Labelling: every paid listing renders the badge "Sponsored" in a visible position. Paid placements must never use words such as "Best," "Top-rated," or "Recommended."
+Errors: return structured errors with a code field (for example, BID_BELOW_MINIMUM, WEEK_CLOSED, KYC_PENDING).
+
+Suggested stack (flexible): React/Next.js for the frontend, Node.js or Python for the API, PostgreSQL, Redis for short-lived locks and rate limiting, a job scheduler for closing auctions (cron or BullMQ), Razorpay or Cashfree for payments, and an event table for analytics. Use an analytics warehouse only after volume justifies it.
+
+2. Step 19: Public website
+2.1 Pages and routes
+Route	Purpose
+/	Homepage: ATH slot, This Week slots per category, top organic brands, category tiles, search bar
+/c/{category-slug}	Category page: This Week slot at top (labelled "Sponsored"), then organic leaderboard
+/b/{brand-slug}	Brand profile: logo, description, category, links, reviews summary, badges
+/leaderboard/all-time	ATH history: past ATH holders with dates and winning amounts
+/leaderboard/weekly/{week}	Archive of past weekly winners (winning price shown only if owner chooses; default: shown)
+/search?q=	Search across brands, categories, and tags
+/advertise	Advertiser landing page: how it works, pricing, sign-up CTA
+/terms, /privacy, /labelling-policy, /refunds	Legal pages, required before launch
+2.2 Categories
+Table categories: id, name, slug, sort_order, is_active.
+Initial seed: AI, Fashion, Food, Entertainment, Automobiles. Admin can add more.
+A brand belongs to one primary category and may have up to two secondary tags.
+2.3 Brand profile fields
+Name, slug (unique), logo (upload, validated for type and size), short description (max 160 chars), long description (max 2000 chars), website URL, social links, primary category, tags, location (city and state), verified flag, and claim status.
+Profiles are created by advertisers or claimed by them. Unclaimed profiles show "Unverified."
+2.4 Organic ranking
+Computed per category, recalculated nightly.
+Inputs (weights configurable in a settings table): verified review count, average review rating, recency-weighted engagement (profile views, outbound clicks), and account age.
+Paid status has no effect on organic score. Test this with a unit test.
+Store the score and the factor breakdown so it can be explained publicly (required by India's 2026 ranking-disclosure rules, which are advisory for now).
+2.5 Search
+Full-text search (PostgreSQL tsvector is sufficient to start).
+Results page shows organic results first, then a clearly labelled "Sponsored" block if a paid result matches.
+2.6 Performance and SEO
+Server-side rendering for public pages.
+sitemap.xml and robots.txt.
+Unique meta titles and descriptions per page.
+Target Core Web Vitals in the "good" range on mid-range Android over 4G.
+2.7 Acceptance criteria
+A visitor can browse, search, and open any brand profile without an account.
+Paid slots are visually distinct and labelled on every page where they appear.
+Organic order is identical whether or not a brand has a paid placement (automated test).
+3. Step 20: Advertiser dashboard
+3.1 Registration and KYC
+Sign-up with business email (verified by one-time link) and mobile number (verified by OTP).
+Required business details: legal name, entity type, PAN, GSTIN (optional for individuals but required before any paid placement), registered address, and authorised signatory.
+KYC status: PENDING, VERIFIED, REJECTED. Paid bidding is blocked until VERIFIED.
+Store PAN and GSTIN encrypted at rest. Show only the last four characters in the UI.
+KYC review is manual in the admin panel at launch.
+3.2 Profile management
+Edit brand profile (see 2.3).
+Manage team members with roles: OWNER, EDITOR, VIEWER. Only OWNER can bid or pay.
+3.3 Campaign setup
+A campaign is a booking for one placement type: ATH or WEEKLY_SLOT (with a category and a week).
+Fields: placement type, category (for weekly), target week (for weekly), creative (logo and headline, max 60 chars), and destination URL.
+Creative must pass a basic moderation check (no prohibited categories; manual review queue for flagged content).
+3.4 Bidding screen
+Shows the auction for a chosen category and week.
+Shows: time remaining until close, number of active bids (not amounts), minimum next bid, and the advertiser's own bid status (PLACED, REVISED, WON, LOST).
+Advertiser can place or revise a bid until close. Each revision replaces the previous one. The old bid row is kept with status SUPERSEDED.
+Clear confirmation step before placing a bid, showing the amount, the week, and the rule that the bid cannot be withdrawn after close.
+3.5 Payment history
+List of invoices, payment status, refunds, and GST amounts.
+Download invoice as PDF.
+3.6 Analytics view
+Charts and tables for impressions, unique visitors, clicks, CTR, geography (state and city only), device split, and campaign duration (see Step 23).
+Date range selector. Default: current campaign.
+3.7 Acceptance criteria
+An advertiser without VERIFIED KYC cannot see the bid button enabled.
+A non-owner team member cannot place a bid.
+Every bid change is visible in the advertiser's history.
+4. Step 21: Bidding engine
+
+This is the most safety-critical component. Test it thoroughly.
+
+4.1 Auction types
+Weekly slot auction: one auction per category per week. Sealed bids.
+ATH: not an auction. It is derived from the highest winning weekly bid recorded so far (see 4.6).
+Configurable pricing rule (WEEKLY_PRICING_RULE): FIRST_PRICE or SECOND_PRICE. Default: SECOND_PRICE (the winner pays the second-highest bid plus ₹1, or the minimum bid if there is no second bid).
+4.2 Week definition
+A placement week runs Monday 00:00:00 IST to Sunday 23:59:59 IST.
+The bidding window for placement week W opens at Monday 00:00 IST of week W−1 and closes at Sunday 20:00 IST of week W−1. Make the close time configurable.
+Results are published immediately at close.
+Placement for week W goes live at Monday 00:00 IST of week W.
+4.3 Data model (core tables)
+auctions            id, category_id, placement_week_start (date), opens_at, closes_at,
+                    status [SCHEDULED|OPEN|CLOSED|SETTLED|VOID], winning_bid_id,
+                    clearing_price_paise, created_at
+bids                id, auction_id, campaign_id, advertiser_id, amount_paise,
+                    status [ACTIVE|SUPERSEDED|WON|LOST|WITHDRAWN_BY_SYSTEM|VOID],
+                    placed_at, created_at
+                    UNIQUE (auction_id, advertiser_id) WHERE status = 'ACTIVE'
+placements          id, type [ATH|WEEKLY], category_id, auction_id, advertiser_id,
+                    starts_at, ends_at, status [PENDING_PAYMENT|ACTIVE|ENDED|CANCELLED]
+ath_records         id, advertiser_id, placement_week_start, amount_paise, set_at
+audit_events        id, entity_type, entity_id, action, actor_id, before_json,
+                    after_json, request_id, created_at
+4.4 Bid validation rules (enforced server-side)
+Advertiser KYC is VERIFIED.
+Campaign belongs to the advertiser and the caller has OWNER or EDITOR role.
+Auction status is OPEN and now() < closes_at.
+amount_paise >= minimum_bid_paise (default ₹99 = 9900 paise).
+amount_paise is a multiple of 100 (whole rupees only) to avoid tie-breaking confusion.
+Bid increment: new bid must be at least ₹1 more than the advertiser's own previous active bid if revising upward. Reducing a bid is allowed until close.
+Amount is capped at a configurable maximum (default ₹5,00,000) to prevent typos.
+The advertiser has no pending payment on an unpaid previous win in the same category.
+4.5 Concurrency
+Use a database transaction with SELECT ... FOR UPDATE on the auctions row when placing or revising a bid.
+Enforce the one-active-bid-per-advertiser-per-auction rule with a partial unique index.
+Bids placed within the final 60 seconds are processed in the same transaction as the close check. A bid is accepted only if the transaction commits before closes_at.
+4.6 Close and settlement job
+
+Runs every minute and closes any auction where closes_at <= now(). For each auction:
+
+Lock the auction row. Set status CLOSED.
+Select all ACTIVE bids, ordered by amount_paise DESC, placed_at ASC (earliest bid wins ties).
+Winner = first bid. Mark WON; all others LOST.
+Clearing price:
+SECOND_PRICE: second bid amount + ₹1, capped at winner's bid. If no second bid, the minimum bid.
+FIRST_PRICE: winner's bid.
+Create a placements row with status PENDING_PAYMENT and a payment due window (default 24 hours).
+Send the winner a payment request. Set auction status SETTLED once payment succeeds. If the winner has not paid within the window, mark the placement CANCELLED, record the bid as VOID, and offer the slot to the second bidder at their bid amount. Repeat once.
+If the auction has no bids, leave the slot to organic/house content and set VOID.
+Write audit events for every step.
+4.7 ATH update
+When a weekly placement moves to ACTIVE with a payment verified, compare its clearing price to the current ATH. If higher (or equal and earlier, under tie rules), insert a row in ath_records and update the homepage ATH slot.
+Note: because the ATH is based on clearing price, decide with the owner whether to use clearing price or the winner's bid amount. Default: clearing price.
+4.8 Public visibility of bids
+Public pages show only: number of bidders for the current auction, whether the auction is open or closed, and results after close (winner's brand and the clearing price, if the owner chooses to publish it).
+Advertisers never see other advertisers' amounts.
+4.9 Failure and dispute handling
+Admin can VOID an auction with a logged reason. Refunds follow the refund policy.
+A bid cannot be deleted. Only status changes are allowed.
+4.10 Required tests
+Two bids at the same amount: earliest timestamp wins.
+Bid at exactly closes_at: accepted or rejected consistently based on server time.
+Concurrent revisions from the same advertiser: only one active bid remains.
+Close job run twice: no double settlement (idempotent).
+Winner does not pay: fallback to second bidder runs exactly once.
+Timezone test: week boundaries across the IST/UTC date line are correct.
+5. Step 22: Payment integration
+5.1 Gateway
+Use an Indian gateway supporting UPI, cards, net banking, and webhooks (Razorpay or Cashfree).
+Test mode only until PAYMENTS_LIVE is enabled.
+5.2 Flow
+Winner receives a placement with status PENDING_PAYMENT and a payment link.
+Backend creates a gateway order with amount_paise (clearing price) and a unique receipt = placement ID.
+Frontend opens the gateway checkout. The frontend result is never treated as proof of payment.
+Gateway webhook (payment.captured or equivalent) arrives. Verify the webhook signature, then:
+Store the payment with status CAPTURED.
+Mark the placement ACTIVE at the start of its week.
+Generate the invoice.
+Reconciliation job, daily: compare captured payments against the gateway's settlement report. Flag mismatches for admin review.
+5.3 Invoices (GST)
+Issue a GST tax invoice per payment, numbered sequentially per financial year with no gaps (for example BBV/2027-28/000001).
+Contents: supplier GSTIN and address, buyer GSTIN and address, invoice number and date, SAC code for advertising services (CA to confirm the exact code), taxable value, CGST/SGST or IGST depending on place of supply, total.
+Store PDF in object storage. Link from the payment history page.
+GST rate: confirm with CA before launch (the earlier draft said 18%; treat this as unconfirmed).
+5.4 Refunds
+Policy (to be finalised by lawyer): full refund if the placement is cancelled by the platform or voided for error; no refund for a slot that has run, except for a documented technical failure.
+Refunds are issued via the gateway API. Store refund ID, status, and reason. Refund webhook updates status.
+Refund does not reverse ATH history unless admin decides so, with an audit entry.
+5.5 Settlement tracking
+Track gateway settlements (payout to the company's bank) against captured payments.
+Show a monthly report: gross captured, refunds, gateway fees, net settled, pending settlement.
+5.6 Security
+Never store card numbers. Store only gateway IDs and last-four data if returned.
+Verify every webhook signature. Reject unsigned or replayed events (store event IDs).
+Amount validation: the server recomputes the amount from the placement record, never from client input.
+5.7 Acceptance criteria
+A placement can never become ACTIVE without a verified webhook.
+A duplicate webhook does not create a second payment.
+Every captured payment has exactly one invoice.
+6. Step 23: Analytics system
+6.1 Privacy first
+No personal data is stored. Do not store raw IP addresses. Use IP only to derive a coarse location (state and city), then discard it.
+Visitor identity uses a first-party, random, rotating cookie or a salted daily hash. Do not share cross-site identifiers.
+Respect the browser's Do Not Track signal where practical.
+Consent banner for any non-essential cookie, per DPDP Act requirements (confirm with lawyer).
+Advertisers see aggregated numbers only, with a minimum group size of 10 unique visitors before showing a breakdown.
+6.2 Events
+
+Collected via a lightweight client script and a server-side endpoint:
+
+Event	Fired when	Key fields
+placement_impression	Paid slot is at least 50% visible for 1 second	placement_id, page, timestamp, device, state
+brand_view	Brand profile page loads	brand_id, referrer_type
+placement_click	Paid slot is clicked	placement_id, destination
+outbound_click	Any link to an advertiser's website	brand_id, source
+search	Search submitted	query (truncated), result_count
+Store events in an events table partitioned by day. Migrate to a columnar store later if needed.
+6.3 Metrics
+Impressions: count of placement_impression events, deduplicated per visitor per placement per hour.
+Unique visitors: distinct visitor identifiers per placement per day.
+Clicks: placement_click, deduplicated per visitor per placement per hour.
+CTR: clicks ÷ impressions. Show as a percentage with two decimals. Return null if impressions are fewer than 100.
+Geography: state and city, top 10, aggregated.
+Device: mobile, desktop, tablet.
+Campaign duration: days active, and performance by day.
+6.4 Bot filtering
+Drop events from known bot user agents.
+Drop more than 20 events per visitor per minute.
+Flag placements with abnormally high CTR (above 15%) for manual review.
+6.5 Reporting
+Dashboard (Step 20) reads from pre-aggregated daily tables (placement_daily_stats) updated by a nightly job, plus live counts for the current day.
+Monthly PDF report per advertiser (used in Step 32).
+6.6 Acceptance criteria
+Same visitor clicking the same placement 10 times in an hour counts as one click.
+No table contains raw IP addresses (automated schema check).
+Advertiser cannot see a breakdown with fewer than 10 unique visitors.
+7. Step 29: Introduce paid placements
+Enable paid placements only after PAYMENTS_LIVE is on and KYC is in place.
+Launch with one category and one city cluster or all India, as the owner chooses.
+Show "Sponsored" labels in the design from day one.
+Admin panel: manually approve the first 10 advertisers.
+Metrics to track: number of paid placements sold, revenue, average clearing price, placement fill rate (share of weeks with at least one bid).
+8. Step 30: Test bidding
+Run a controlled pilot: invite-only, 5 to 10 advertisers, one category, 4 to 8 weeks.
+Enable bidding for pilot advertisers only (allowlist in config).
+Track: number of bidders per auction, bid distribution, clearing price vs. minimum, repeat bidding rate, and whether second-price vs. first-price changes behaviour (run both in different categories if the owner agrees).
+Collect advertiser feedback after each auction. Store as structured survey responses.
+Decision gates (owner to set): e.g. "at least 3 bidders per auction on average for 4 consecutive weeks."
+9. Step 31: Add packages
+9.1 Packages (prices are placeholders; owner to set)
+Package	Includes	Billing
+Featured Profile	Highlighted profile card in category listing, "Sponsored" label	Monthly fixed fee
+Premium Placement	Weekly auction eligibility, priority in search for their category	Per-week, via auction
+Analytics Plus	Full dashboard, monthly PDF report, geography and device breakdown	Monthly subscription
+Campaign Bundle	Featured Profile + 4 weekly bids pre-approved + Analytics Plus	Monthly or quarterly
+Verified Badge	KYC-verified badge on profile	One-time or annual fee
+9.2 Implementation
+Subscriptions use the gateway's subscription or recurring-payment API. Confirm support for UPI AutoPay limits with the gateway before committing.
+Entitlements table: advertiser_id, package_code, starts_at, ends_at, status. Feature checks read entitlements, not payment status directly.
+Downgrades and cancellations take effect at the end of the billing period. No mid-period proration unless the owner approves.
+Each package change is recorded in the audit log.
+9.3 Acceptance criteria
+An expired subscription removes entitlements within 24 hours without deleting data.
+Premium Placement cannot be bought without VERIFIED KYC.
+10. Step 32: Prove advertiser value
+10.1 Monthly advertiser report
+
+Auto-generated PDF, emailed on the 1st of each month:
+
+Impressions, unique visitors, clicks, CTR, with comparison to the platform's average CTR for the same category.
+Placements held, weeks, and total spend.
+Geography and device summary.
+Plain-language summary: what worked and what didn't. Avoid guaranteed-results language.
+10.2 Campaign results page
+Per-campaign timeline of daily impressions and clicks.
+Clear note on sample size (for example, "Based on 2,340 impressions. Results may vary.").
+10.3 Renewal tracking
+Track renewal rate, churn reason (from a short exit survey), and average spend per advertiser.
+Dashboard for admins: cohort retention by first-placement month.
+10.4 Trust features
+Public "How we measure" page that explains impression, click, and unique-visitor definitions, and bot filtering. This directly supports the transparency expectations in India's e-commerce rules.
+Do not publish advertiser results publicly without written consent.
+10.5 Acceptance criteria
+Monthly report numbers match the raw event data for the same period (automated reconciliation test within 1% tolerance, after bot filtering).
+Every metric shown to advertisers has a documented definition.
+11. Out of scope for the first release
+Mobile apps (responsive web only).
+Multi-country or multi-currency support.
+Real-time live bidding (replaced by weekly sealed bids).
+Cross-site tracking or third-party ad network integration.
+Automated creative moderation using AI (manual queue at launch).
+12. Open questions for the owner
+Confirm the ATH rule: is it based on the highest weekly clearing price, or the highest winning bid?
+Confirm second-price as the default weekly pricing rule.
+Should winning prices be public?
+Which category launches first, and is the launch national or city-based?
+Final package prices and refund policy (lawyer to review).
+Confirm the SAC code, GST rate, and invoice format with a CA.
+Confirm the bidding window times (default: close Sunday 20:00 IST).
